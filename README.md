@@ -6,7 +6,7 @@ live terminal pane.
 ## Install
 
 ```sh
-pi install npm:paneopticon
+pi install git:github.com/scottdraper8/paneopticon
 ```
 
 ## Tool
