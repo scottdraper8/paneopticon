@@ -11,19 +11,25 @@ pi install git:github.com/scottdraper8/paneopticon
 
 ## Tool
 
-The extension registers a `dispatch` tool with five actions:
+The extension registers a `dispatch` tool. Every action returns immediately.
 
-| Action  | Effect                                                                                  |
-| ------- | --------------------------------------------------------------------------------------- |
-| `start` | Starts one or more children from `tasks`                                                |
-| `send`  | Sends a message to a child; `delivery` is `auto`, `steer`, or `follow_up`               |
-| `list`  | Reports every child, or one child by `id`                                               |
-| `wait`  | Waits for children by `id` or `ids`; `mode` `any` returns at the first settle, `all` at the last |
-| `stop`  | Stops a child                                                                           |
+| Action  | Effect                                                                    |
+| ------- | ------------------------------------------------------------------------- |
+| `start` | Starts one or more children from `tasks`                                  |
+| `send`  | Sends a message to a child; `delivery` is `auto`, `steer`, or `follow_up` |
+| `list`  | Reports every child, or one child by `id`                                 |
+| `stop`  | Stops a child                                                             |
 
 Each task sets `task` and optionally `role`, `model`, `thinking`, and `cwd`. Unset fields use the
 parent session's values. Children run Pi in RPC mode with the `dispatch` tool removed, so they
 complete their task without starting agents of their own.
+
+## Reports
+
+When a child finishes a run, fails, or exits, paneopticon sends its status and final message to the
+parent session as a `paneopticon-settled` message. Reports that arrive within 1.5 seconds of each
+other are combined. An idle parent starts a new turn to handle the report; a busy parent receives it
+after its current run. `stop` ends a child quietly.
 
 ## Panes
 
@@ -42,8 +48,8 @@ complete their task without starting agents of their own.
 | ------------------------ | ----------------------------------------------- |
 | `PANEOPTICON_EXECUTABLE` | Command used to start child Pi processes         |
 
-[`docs/nonblocking.md`](docs/nonblocking.md) describes how `start`, `send`, `wait`, and `stop`
-hold the parent turn and the planned receipt-based design.
+[`docs/design.md`](docs/design.md) describes the planned interactive panes, agent roster, and
+multiplexer adapters.
 
 ## Development
 

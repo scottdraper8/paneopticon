@@ -1,9 +1,10 @@
-import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -24,6 +25,9 @@ const MAX_RPC_RECORD_BYTES = 16 * 1024 * 1024;
 const MAX_VISIBLE_AGENTS = 10;
 const MIN_PANE_ROWS = 10;
 const SETTLED_PANE_HOLD_MS = 5_000;
+const SETTLEMENT_COALESCE_MS = 1_500;
+const SETTLEMENT_TEXT_LIMIT = 8_000;
+const execFileAsync = promisify(execFile);
 type Status = "queued" | "starting" | "running" | "idle" | "stopping" | "stopped" | "failed";
 type Pane = { kind: "kitty" | "tmux"; id: string };
 type Job = { task: string; role?: string; cwd?: string; model?: string; thinking?: string };
@@ -56,7 +60,7 @@ type Agent = {
   displayBlocks: Map<number, { kind: "text" | "thinking"; written: number; truncated: boolean }>;
   queuedRun?: QueuedRun | undefined;
   interactive: boolean;
-  onUpdate?: ((text: string) => void) | undefined;
+  notify: boolean;
   requestCounter: number;
   runSequence: number;
   pending: Map<
@@ -67,7 +71,6 @@ type Agent = {
       timer: ReturnType<typeof setTimeout>;
     }
   >;
-  settleWaiters: Set<() => void>;
   exitWaiters: Set<() => void>;
   closed: boolean;
   exitCode: number | null;
@@ -82,6 +85,9 @@ let shuttingDown = false;
 let queuePump: Promise<void> | undefined;
 let queuePumpRequested = false;
 let queueTimer: ReturnType<typeof setTimeout> | undefined;
+const pendingSettlements = new Map<string, Agent>();
+let settlementTimer: ReturnType<typeof setTimeout> | undefined;
+const commandAvailability = new Map<string, boolean>();
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null;
@@ -92,8 +98,23 @@ function asRecord(value: unknown): JsonRecord | undefined {
 function quote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
-function commandExists(command: string): boolean {
-  return spawnSync("sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "sh", command]).status === 0;
+type CommandResult = { ok: boolean; stdout: string; stderr: string };
+async function run(command: string, args: string[], timeout = 5000): Promise<CommandResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, { encoding: "utf8", timeout });
+    return { ok: true, stdout, stderr };
+  } catch (error) {
+    const failure = asRecord(error);
+    const stderr = failure?.stderr || failure?.message || "command failed";
+    return { ok: false, stdout: String(failure?.stdout ?? ""), stderr: String(stderr) };
+  }
+}
+async function commandExists(command: string): Promise<boolean> {
+  const known = commandAvailability.get(command);
+  if (known !== undefined) return known;
+  const available = (await run("sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "sh", command])).ok;
+  commandAvailability.set(command, available);
+  return available;
 }
 function piChildCommand(args: string[]): { command: string; args: string[] } {
   const override = process.env.PANEOPTICON_EXECUTABLE;
@@ -111,11 +132,11 @@ type KittyContext = {
   columns: number;
   capacity: number;
 };
-function kittyContext(): KittyContext | undefined {
+async function kittyContext(): Promise<KittyContext | undefined> {
   const windowId = process.env.KITTY_WINDOW_ID;
-  if (!windowId || !/^\d+$/.test(windowId) || !commandExists("kitty")) return undefined;
-  const result = spawnSync("kitty", ["@", "ls"], { encoding: "utf8", timeout: 5000 });
-  if (result.status !== 0) return undefined;
+  if (!windowId || !/^\d+$/.test(windowId) || !(await commandExists("kitty"))) return undefined;
+  const result = await run("kitty", ["@", "ls"]);
+  if (!result.ok) return undefined;
   try {
     const osWindows: KittyOsWindow[] = JSON.parse(result.stdout);
     for (const osWindow of osWindows)
@@ -140,102 +161,93 @@ function kittyContext(): KittyContext | undefined {
   } catch {}
   return undefined;
 }
-function ensureKittyLayout(context: KittyContext): string | undefined {
+async function ensureKittyLayout(context: KittyContext): Promise<string | undefined> {
   if (!previousKittyLayouts.has(context.tabId))
     previousKittyLayouts.set(context.tabId, context.layout);
-  const result = spawnSync(
-    "kitty",
-    ["@", "goto-layout", "--match", `id:${context.tabId}`, "tall:bias=60;full_size=1"],
-    { encoding: "utf8", timeout: 5000 },
-  );
-  return result.status === 0
-    ? undefined
-    : (result.stderr || result.error?.message || `exit ${result.status}`).trim();
+  const result = await run("kitty", [
+    "@",
+    "goto-layout",
+    "--match",
+    `id:${context.tabId}`,
+    "tall:bias=60;full_size=1",
+  ]);
+  return result.ok ? undefined : result.stderr.trim();
 }
-function restoreKittyLayout(): void {
-  for (const [tabId, layout] of previousKittyLayouts) {
-    spawnSync("kitty", ["@", "goto-layout", "--match", `id:${tabId}`, layout], {
-      encoding: "utf8",
-      timeout: 5000,
-    });
-  }
+async function restoreKittyLayout(): Promise<void> {
+  const layouts = [...previousKittyLayouts];
   previousKittyLayouts.clear();
+  await Promise.all(
+    layouts.map(([tabId, layout]) =>
+      run("kitty", ["@", "goto-layout", "--match", `id:${tabId}`, layout]),
+    ),
+  );
 }
-function openPane(
+async function openPane(
   log: string,
   title: string,
   context?: KittyContext,
-): { pane?: Pane; error?: string } {
+): Promise<{ pane?: Pane; error?: string }> {
   if (process.env.KITTY_WINDOW_ID) {
-    if (!commandExists("kitty"))
+    if (!(await commandExists("kitty")))
       return { error: "KITTY_WINDOW_ID is set but the kitty command is unavailable" };
     const windowId = process.env.KITTY_WINDOW_ID;
     if (!/^\d+$/.test(windowId)) return { error: `Invalid KITTY_WINDOW_ID: ${windowId}` };
     if (!context) return { error: `Kitty window ${windowId} is unavailable` };
-    const layoutError = ensureKittyLayout(context);
+    const layoutError = await ensureKittyLayout(context);
     if (layoutError) return { error: `Kitty layout failed: ${layoutError}` };
-    const result = spawnSync(
-      "kitty",
-      [
-        "@",
-        "launch",
-        "--match",
-        `window_id:${windowId}`,
-        "--next-to",
-        `id:${windowId}`,
-        "--keep-focus",
-        "--title",
-        title,
-        "--",
-        "bash",
-        paneScript,
-        log,
-      ],
-      { encoding: "utf8", timeout: 5000 },
-    );
+    const result = await run("kitty", [
+      "@",
+      "launch",
+      "--match",
+      `window_id:${windowId}`,
+      "--next-to",
+      `id:${windowId}`,
+      "--keep-focus",
+      "--title",
+      title,
+      "--",
+      "bash",
+      paneScript,
+      log,
+    ]);
     const paneId = result.stdout.trim();
-    if (result.status === 0 && /^\d+$/.test(paneId)) return { pane: { kind: "kitty", id: paneId } };
-    return {
-      error: `Kitty pane launch failed: ${(result.stderr || result.error?.message || `exit ${result.status}`).trim()}`,
-    };
+    if (result.ok && /^\d+$/.test(paneId)) return { pane: { kind: "kitty", id: paneId } };
+    return { error: `Kitty pane launch failed: ${result.stderr.trim()}` };
   }
   if (process.env.TMUX && process.env.TMUX_PANE) {
-    if (!commandExists("tmux")) return { error: "TMUX is set but the tmux command is unavailable" };
+    if (!(await commandExists("tmux")))
+      return { error: "TMUX is set but the tmux command is unavailable" };
     const command = `bash ${quote(paneScript)} ${quote(log)}`;
-    const result = spawnSync(
-      "tmux",
-      ["split-window", "-d", "-P", "-F", "#{pane_id}", "-t", process.env.TMUX_PANE, command],
-      { encoding: "utf8", timeout: 5000 },
-    );
-    if (result.status === 0 && /^%\d+$/.test(result.stdout.trim()))
+    const result = await run("tmux", [
+      "split-window",
+      "-d",
+      "-P",
+      "-F",
+      "#{pane_id}",
+      "-t",
+      process.env.TMUX_PANE,
+      command,
+    ]);
+    if (result.ok && /^%\d+$/.test(result.stdout.trim()))
       return { pane: { kind: "tmux", id: result.stdout.trim() } };
-    return {
-      error: `tmux pane launch failed: ${(result.stderr || result.error?.message || `exit ${result.status}`).trim()}`,
-    };
+    return { error: `tmux pane launch failed: ${result.stderr.trim()}` };
   }
   return {};
 }
-function closePane(pane: Pane | undefined): void {
+async function closePane(pane: Pane | undefined): Promise<void> {
   if (!pane) return;
-  if (pane.kind === "kitty")
-    spawnSync("kitty", ["@", "close-window", "--match", `id:${pane.id}`], {
-      encoding: "utf8",
-      timeout: 5000,
-    });
-  else spawnSync("tmux", ["kill-pane", "-t", pane.id], { encoding: "utf8", timeout: 5000 });
+  if (pane.kind === "kitty") await run("kitty", ["@", "close-window", "--match", `id:${pane.id}`]);
+  else await run("tmux", ["kill-pane", "-t", pane.id]);
 }
-function paneColumns(pane: Pane | undefined): number | undefined {
+async function paneColumns(pane: Pane | undefined): Promise<number | undefined> {
   if (!pane) return undefined;
   if (pane.kind === "tmux") {
-    const result = spawnSync("tmux", ["display-message", "-p", "-t", pane.id, "#{pane_width}"], {
-      encoding: "utf8",
-      timeout: 5000,
-    });
+    const result = await run("tmux", ["display-message", "-p", "-t", pane.id, "#{pane_width}"]);
     const columns = Number(result.stdout.trim());
-    return result.status === 0 && Number.isFinite(columns) && columns > 0 ? columns : undefined;
+    return result.ok && Number.isFinite(columns) && columns > 0 ? columns : undefined;
   }
-  const result = spawnSync("kitty", ["@", "ls"], { encoding: "utf8", timeout: 5000 });
-  if (result.status !== 0) return undefined;
+  const result = await run("kitty", ["@", "ls"]);
+  if (!result.ok) return undefined;
   try {
     const osWindows: KittyOsWindow[] = JSON.parse(result.stdout);
     for (const osWindow of osWindows)
@@ -247,8 +259,8 @@ function paneColumns(pane: Pane | undefined): number | undefined {
   } catch {}
   return undefined;
 }
-function refreshDisplayWidth(agent: Agent): void {
-  const columns = paneColumns(agent.pane);
+async function refreshDisplayWidth(agent: Agent): Promise<void> {
+  const columns = await paneColumns(agent.pane);
   if (columns) agent.displayWidth = Math.max(32, columns);
 }
 function appendLog(agent: Agent, text: string): void {
@@ -407,10 +419,6 @@ function textOf(message: unknown): string {
       .join("\n");
   return "";
 }
-function settleWaiters(agent: Agent): void {
-  for (const resolve of agent.settleWaiters) resolve();
-  agent.settleWaiters.clear();
-}
 function resolveExitWaiters(agent: Agent): void {
   for (const resolve of agent.exitWaiters) resolve();
   agent.exitWaiters.clear();
@@ -418,7 +426,7 @@ function resolveExitWaiters(agent: Agent): void {
 function releasePane(agent: Agent): void {
   if (agent.cleanupTimer) clearTimeout(agent.cleanupTimer);
   agent.cleanupTimer = undefined;
-  closePane(agent.pane);
+  void closePane(agent.pane);
   agent.pane = undefined;
 }
 function holdSettledPane(agent: Agent): void {
@@ -429,7 +437,7 @@ function holdSettledPane(agent: Agent): void {
   if (agent.cleanupTimer) clearTimeout(agent.cleanupTimer);
   agent.cleanupTimer = setTimeout(() => {
     agent.cleanupTimer = undefined;
-    closePane(agent.pane);
+    void closePane(agent.pane);
     agent.pane = undefined;
     scheduleQueuePump();
   }, SETTLED_PANE_HOLD_MS);
@@ -594,8 +602,8 @@ function handleRecord(agent: Agent, record: unknown): void {
         agent.status = "idle";
         logFooter(agent);
         holdSettledPane(agent);
+        queueSettlement(agent);
       }
-      settleWaiters(agent);
       break;
     case "error":
       agent.error = String(record.message || record.error || "Unknown child agent error");
@@ -637,29 +645,6 @@ function consumeStdout(agent: Agent, chunk: string): void {
     );
   }
 }
-function waitUntilSettled(
-  agent: Agent,
-  timeoutMs?: number,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (agent.status !== "queued" && agent.status !== "starting" && agent.status !== "running")
-    return Promise.resolve(true);
-  return new Promise((resolve) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const done = (settled: boolean) => {
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      agent.settleWaiters.delete(onSettle);
-      resolve(settled);
-    };
-    const onSettle = () => done(true);
-    const abort = () => done(false);
-    agent.settleWaiters.add(onSettle);
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) return done(false);
-    if (timeoutMs !== undefined) timer = setTimeout(() => done(false), timeoutMs);
-  });
-}
 function waitUntilExited(agent: Agent, timeoutMs: number): Promise<boolean> {
   if (agent.closed) return Promise.resolve(true);
   return new Promise((resolve) => {
@@ -682,7 +667,6 @@ async function stopAgent(agent: Agent, immediate = false): Promise<void> {
     agent.queuedRun = undefined;
     const index = runQueue.indexOf(agent.id);
     if (index >= 0) runQueue.splice(index, 1);
-    settleWaiters(agent);
     resolveExitWaiters(agent);
     finishAgentFiles(agent);
     scheduleQueuePump();
@@ -742,13 +726,12 @@ function attachChild(agent: Agent): void {
       agent.status = "failed";
     }
     failPending(agent, error);
-    settleWaiters(agent);
   });
   child.once("error", (error) => {
     agent.error = error.message;
     agent.status = "failed";
     failPending(agent, error);
-    settleWaiters(agent);
+    queueSettlement(agent);
   });
   child.once("close", (code, childSignal) => {
     if (agent.lineBuffer.trim()) {
@@ -764,19 +747,14 @@ function attachChild(agent: Agent): void {
     if (!wasStopping && code !== 0 && !agent.error)
       agent.error = `Pi child exited ${code ?? childSignal ?? "without a status"}${agent.stderr ? `: ${agent.stderr}` : ""}`;
     failPending(agent, new Error(agent.error || `Agent ${agent.id} exited`));
-    settleWaiters(agent);
+    if (!wasStopping) queueSettlement(agent);
     resolveExitWaiters(agent);
     finishAgentFiles(agent);
     scheduleQueuePump();
   });
 }
 
-function createAgent(
-  job: Job,
-  ctx: ExtensionContext,
-  pi: ExtensionAPI,
-  onUpdate?: (text: string) => void,
-): Agent {
+function createAgent(job: Job, ctx: ExtensionContext, pi: ExtensionAPI): Agent {
   const id = randomUUID().slice(0, 8);
   const cwd = job.cwd ? path.resolve(ctx.cwd, job.cwd) : ctx.cwd;
   const model = job.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
@@ -806,9 +784,8 @@ function createAgent(
     displayBlocks: new Map(),
     queuedRun: { message: job.task, delivery: "auto", initial: true },
     interactive: ctx.mode === "tui",
-    onUpdate,
+    notify: true,
     pending: new Map(),
-    settleWaiters: new Set(),
     exitWaiters: new Set(),
     closed: false,
     exitCode: null,
@@ -824,18 +801,22 @@ function occupiedVisualSlotCount(): number {
     (agent) => agent.status === "starting" || agent.status === "running" || Boolean(agent.pane),
   ).length;
 }
-function visibleCapacity(agent: Agent): { capacity: number; context?: KittyContext } {
+async function visibleCapacity(
+  agent: Agent,
+): Promise<{ capacity: number; context?: KittyContext | undefined }> {
   if (!agent.interactive) return { capacity: Number.POSITIVE_INFINITY };
-  const context = kittyContext();
+  const context = await kittyContext();
   if (context) return { capacity: context.capacity, context };
   return { capacity: MAX_VISIBLE_AGENTS };
 }
-async function beginQueuedRun(agent: Agent): Promise<void> {
+async function beginQueuedRun(agent: Agent, context: KittyContext | undefined): Promise<void> {
   const run = agent.queuedRun;
   if (!run || agent.closed || shuttingDown) return;
-  const { context } = visibleCapacity(agent);
   agent.displayWidth = context ? Math.max(32, Math.floor(context.columns / 2) - 3) : 72;
   if (!agent.process) attachChild(agent);
+  const paneLaunch = agent.interactive
+    ? openPane(agent.logFile, `dispatch ${agent.role || "agent"} ${agent.id}`, context)
+    : Promise.resolve({});
   try {
     const state = await request(agent, { type: "get_state" }, 10_000);
     const data = asRecord(state.data);
@@ -843,32 +824,25 @@ async function beginQueuedRun(agent: Agent): Promise<void> {
     if (resolved?.provider && resolved?.id) agent.model = `${resolved.provider}/${resolved.id}`;
     if (data?.thinkingLevel) agent.thinking = String(data.thinkingLevel);
   } catch {}
-  const paneResult = agent.interactive
-    ? openPane(agent.logFile, `dispatch ${agent.role || "agent"} ${agent.id}`, context)
-    : {};
+  const paneResult: { pane?: Pane; error?: string } = await paneLaunch;
   agent.pane = paneResult.pane;
   agent.paneError = paneResult.error;
-  refreshDisplayWidth(agent);
+  await refreshDisplayWidth(agent);
   agent.displayBlocks.clear();
   agent.streamText = "";
   logHeader(agent, run.message);
-  agent.status = "starting";
   try {
-    const type = "prompt";
-    const response = await request(agent, { type, message: run.message }, 30_000);
+    const response = await request(agent, { type: "prompt", message: run.message }, 30_000);
     if (asRecord(response.data)?.disposition === "handled")
       throw new Error(`Child ${agent.id} prompt was handled without starting a run`);
     if (agent.status === "starting") agent.status = "running";
     agent.queuedRun = undefined;
     appendLog(agent, `${agent.uiTheme.fg("dim", "Task accepted")}\n`);
-    if (paneResult.error)
-      agent.onUpdate?.(`${agent.id}: running without pane; ${paneResult.error}`);
-    else agent.onUpdate?.(`${agent.id}: started${agent.role ? ` as ${agent.role}` : ""}`);
   } catch (error) {
     agent.error = error instanceof Error ? error.message : String(error);
     await stopAgent(agent, true);
     agent.status = "failed";
-    settleWaiters(agent);
+    queueSettlement(agent);
   }
 }
 
@@ -880,10 +854,11 @@ async function pumpQueue(): Promise<void> {
       runQueue.shift();
       continue;
     }
-    const { capacity } = visibleCapacity(agent);
+    const { capacity, context } = await visibleCapacity(agent);
     if (occupiedVisualSlotCount() >= capacity) break;
     runQueue.shift();
-    await beginQueuedRun(agent);
+    agent.status = "starting";
+    void beginQueuedRun(agent, context);
   }
   if (runQueue.length > 0 && !shuttingDown && !queueTimer) {
     queueTimer = setTimeout(() => {
@@ -891,7 +866,7 @@ async function pumpQueue(): Promise<void> {
       scheduleQueuePump();
     }, 1000);
   }
-  if (runQueue.length === 0 && occupiedVisualSlotCount() === 0) restoreKittyLayout();
+  if (runQueue.length === 0 && occupiedVisualSlotCount() === 0) await restoreKittyLayout();
 }
 let activePi: ExtensionAPI | undefined;
 function scheduleQueuePump(): void {
@@ -907,47 +882,40 @@ function scheduleQueuePump(): void {
   });
 }
 
+function settlementSummary(agent: Agent): string {
+  const text =
+    agent.lastText.length > SETTLEMENT_TEXT_LIMIT
+      ? `${agent.lastText.slice(0, SETTLEMENT_TEXT_LIMIT)}\n[truncated; use dispatch list with id ${agent.id} for the full message]`
+      : agent.lastText;
+  return `${agent.id}${agent.role ? ` · ${agent.role}` : ""} · ${agent.status}${agent.error ? ` · ${agent.error}` : ""}${text ? `\n${text}` : ""}`;
+}
+function deliverSettlements(): void {
+  settlementTimer = undefined;
+  if (!activePi || shuttingDown || pendingSettlements.size === 0) return;
+  const settled = [...pendingSettlements.values()];
+  pendingSettlements.clear();
+  const heading =
+    settled.length === 1 ? "A child agent finished." : `${settled.length} child agents finished.`;
+  try {
+    activePi.sendMessage(
+      {
+        customType: "paneopticon-settled",
+        content: [heading, ...settled.map(settlementSummary)].join("\n\n"),
+        display: true,
+        details: { agents: settled.map((agent) => describeAgent(agent)) },
+      },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+  } catch {}
+}
+function queueSettlement(agent: Agent): void {
+  if (!agent.notify || shuttingDown) return;
+  pendingSettlements.set(agent.id, agent);
+  settlementTimer ??= setTimeout(deliverSettlements, SETTLEMENT_COALESCE_MS);
+}
 function summarize(agent: Agent): string {
   return `${agent.id}${agent.role ? ` · ${agent.role}` : ""} · ${agent.status} · ${agent.model ?? "automatic"}/${agent.thinking}${agent.error ? ` · ${agent.error}` : ""}${agent.lastText ? `\n${agent.lastText}` : ""}`;
 }
-async function waitForAgents(
-  selected: Agent[],
-  mode: "any" | "all",
-  timeoutMs: number | undefined,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (selected.length === 0) return true;
-  if (mode === "all") {
-    const results = await Promise.all(
-      selected.map((agent) => waitUntilSettled(agent, timeoutMs, signal)),
-    );
-    return results.every(Boolean);
-  }
-  if (selected.some((agent) => !["queued", "starting", "running"].includes(agent.status)))
-    return true;
-  return new Promise((resolve) => {
-    let finished = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const controller = new AbortController();
-    const done = (value: boolean) => {
-      if (finished) return;
-      finished = true;
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      controller.abort();
-      resolve(value);
-    };
-    if (signal?.aborted) return done(false);
-    const abort = () => done(false);
-    signal?.addEventListener("abort", abort, { once: true });
-    for (const agent of selected)
-      void waitUntilSettled(agent, timeoutMs, controller.signal).then((settled) => {
-        if (settled) done(true);
-      });
-    if (timeoutMs !== undefined) timer = setTimeout(() => done(false), timeoutMs);
-  });
-}
-
 export default function (pi: ExtensionAPI): void {
   if (process.env.PANEOPTICON_CHILD === "1") return;
   activePi = pi;
@@ -960,10 +928,13 @@ export default function (pi: ExtensionAPI): void {
     if (queueTimer) clearTimeout(queueTimer);
     queueTimer = undefined;
     queuePumpRequested = false;
+    if (settlementTimer) clearTimeout(settlementTimer);
+    settlementTimer = undefined;
+    pendingSettlements.clear();
     await Promise.all([...agents.values()].map((agent) => stopAgent(agent, true)));
     if (queuePump) await queuePump;
     runQueue.length = 0;
-    restoreKittyLayout();
+    await restoreKittyLayout();
     agents.clear();
   });
 
@@ -1001,7 +972,7 @@ export default function (pi: ExtensionAPI): void {
     name: "dispatch",
     label: "Dispatch",
     description:
-      "Start, message, inspect, wait for, or stop isolated Pi child agents. Each task may choose a model, thinking level, working directory, and optional free-form capacity. Omitted settings inherit the parent. Interactive Kitty runs use a height-aware queue with at most ten visible children. Use wait mode any to react to the next completed child, all to join a group, list to inspect state, send for steering or follow-ups, and stop to end a child. Children cannot delegate.",
+      "Start, message, inspect, or stop isolated Pi child agents. Every action returns immediately. Each child reports back on its own: when it finishes or fails, its result arrives as a new message that starts your next turn, so there is no need to wait or poll; end your turn after starting children unless you have independent work. Each task may choose a model, thinking level, working directory, and optional free-form capacity; omitted settings inherit the parent. Use list to inspect current state, send for steering or follow-ups, and stop to end a child. Children cannot delegate.",
     parameters: Type.Union([
       Type.Object({
         action: Type.Literal("start"),
@@ -1015,34 +986,23 @@ export default function (pi: ExtensionAPI): void {
           Type.Union([Type.Literal("auto"), Type.Literal("steer"), Type.Literal("follow_up")]),
         ),
       }),
-      Type.Object({
-        action: Type.Literal("wait"),
-        id: Type.Optional(Type.String()),
-        ids: Type.Optional(Type.Array(Type.String(), { minItems: 1 })),
-        mode: Type.Optional(Type.Union([Type.Literal("any"), Type.Literal("all")])),
-        timeout_ms: Type.Optional(Type.Number({ minimum: 1 })),
-      }),
       Type.Object({ action: Type.Literal("stop"), id: Type.String() }),
       Type.Object({ action: Type.Literal("list"), id: Type.Optional(Type.String()) }),
     ]),
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (params.action === "start") {
         if (shuttingDown || signal?.aborted)
           return respond("Pi is shutting down; no new child agents can start", {}, true);
-        const started = params.tasks.map((job: Job) =>
-          createAgent(job, ctx, pi, (text) =>
-            onUpdate?.({ content: [{ type: "text", text }], details: {} }),
-          ),
-        );
+        const started = params.tasks.map((job: Job) => createAgent(job, ctx, pi));
         scheduleQueuePump();
-        if (queuePump) await queuePump;
         const lines = started.map(
           (agent) =>
-            `${agent.id}${agent.role ? ` · ${agent.role}` : ""} · ${agent.status}${agent.paneError ? ` · ${agent.paneError}` : agent.pane ? ` · ${agent.pane.kind} pane` : agent.status === "queued" ? " · waiting for a visual slot" : ""}`,
+            `${agent.id}${agent.role ? ` · ${agent.role}` : ""} · ${agent.task.slice(0, 80)}`,
         );
-        return respond(lines.join("\n"), {
-          agents: started.map((agent) => describeAgent(agent, false)),
-        });
+        return respond(
+          `Started ${started.length} child agent${started.length === 1 ? "" : "s"}. Each one reports back automatically when it finishes.\n${lines.join("\n")}`,
+          { agents: started.map((agent) => describeAgent(agent, false)) },
+        );
       }
       if (params.action === "list") {
         const selected = params.id
@@ -1053,28 +1013,6 @@ export default function (pi: ExtensionAPI): void {
         return respond(
           selected.length ? selected.map(summarize).join("\n\n") : "No active child agents",
           { agents: selected.map((agent) => describeAgent(agent)) },
-        );
-      }
-      if (params.action === "wait") {
-        const requestedIds = params.ids ?? (params.id ? [params.id] : undefined);
-        const selected = requestedIds
-          ? requestedIds
-              .map((id: string) => agents.get(id))
-              .filter((candidate) => candidate !== undefined)
-          : [...agents.values()].filter((candidate) =>
-              ["queued", "starting", "running"].includes(candidate.status),
-            );
-        if (requestedIds && selected.length !== requestedIds.length)
-          return respond("One or more child agent IDs do not exist", { requestedIds }, true);
-        const mode = params.mode ?? (params.id ? "all" : "any");
-        const settled = await waitForAgents(selected, mode, params.timeout_ms, signal);
-        const finished = selected.filter(
-          (candidate) => !["queued", "starting", "running"].includes(candidate.status),
-        );
-        const report = finished.length ? finished : selected;
-        return respond(
-          report.length ? report.map(summarize).join("\n\n") : "No active child agents",
-          { agents: report.map((candidate) => describeAgent(candidate)), settled, mode },
         );
       }
       const agent = agents.get(params.id);
@@ -1101,6 +1039,7 @@ export default function (pi: ExtensionAPI): void {
             disposition: "queued",
           });
         }
+        agent.notify = true;
         if (agent.status === "idle") {
           releasePane(agent);
           agent.status = "queued";
@@ -1121,25 +1060,33 @@ export default function (pi: ExtensionAPI): void {
                 ? "steer"
                 : "prompt";
         const runSequence = agent.runSequence;
-        const response = await request(agent, {
+        void request(agent, {
           type,
           message: params.message,
           ...(type === "prompt" && delivery === "steer" ? { streamingBehavior: "steer" } : {}),
-        });
-        const disposition = asRecord(response.data)?.disposition;
-        if (
-          disposition === "started" &&
-          agent.runSequence === runSequence &&
-          statusOf(agent) === "idle"
-        )
-          agent.status = "running";
-        return respond(`Message ${disposition ?? "sent"} to ${agent.id}`, {
+        }).then(
+          (response) => {
+            const disposition = asRecord(response.data)?.disposition;
+            if (
+              disposition === "started" &&
+              agent.runSequence === runSequence &&
+              statusOf(agent) === "idle"
+            )
+              agent.status = "running";
+          },
+          (error: unknown) => {
+            agent.error = `Message delivery failed: ${error instanceof Error ? error.message : String(error)}`;
+            queueSettlement(agent);
+          },
+        );
+        return respond(`Message sent to ${agent.id} as ${type}`, {
           agent: describeAgent(agent),
-          disposition,
+          delivery: type,
         });
       }
-      await stopAgent(agent);
-      return respond(`Stopped ${agent.id}`, { agent: describeAgent(agent) });
+      agent.notify = false;
+      void stopAgent(agent);
+      return respond(`Stopping ${agent.id}`, { agent: describeAgent(agent) });
     },
   });
 }
