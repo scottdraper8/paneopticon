@@ -1,0 +1,82 @@
+minimum_pre_commit_version: "4.7.0"
+default_install_hook_types: [pre-commit, pre-push]
+
+repos:
+  - repo: local
+    hooks:
+      - id: policy
+        name: Verify pinned dependencies and hardened workflows
+        entry: node scripts/check-policy.ts
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: biome
+        name: Format and lint with Biome
+        entry: node_modules/.bin/biome check --no-errors-on-unmatched --files-ignore-unknown=true
+        language: system
+        types_or: [ts, json]
+      - id: markdownlint
+        name: Lint Markdown
+        entry: node_modules/.bin/markdownlint-cli2
+        language: system
+        types: [markdown]
+      - id: typecheck
+        name: Typecheck
+        entry: node_modules/.bin/tsc -p tsconfig.json
+        language: system
+        pass_filenames: false
+        files: '^((src|scripts)/.*\.ts|tsconfig\.json|package\.json|pnpm-lock\.yaml)$'
+      - id: unstale-advisories
+        name: Check locked dependencies for advisories
+        entry: bash
+        args: ["-c", 'report="$(unstale advisories)" && printf "%s\n" "$report" && printf "%s\n" "$report" | grep -q "^Lockfile advisories: 0 of "']
+        language: system
+        pass_filenames: false
+        files: '^(package\.json|pnpm-lock\.yaml)$'
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-yaml
+        exclude: '^pnpm-lock\.yaml$'
+      - id: check-yaml
+        alias: check-pnpm-lock
+        name: Check pnpm lockfile
+        files: '^pnpm-lock\.yaml$'
+        args: [--allow-multiple-documents]
+      - id: check-json
+      - id: check-symlinks
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint
+
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: a6564f5d57444e123433a5c9af733e3975c77229 # v0.11.0.1-1
+    hooks:
+      - id: shellcheck
+        files: '^(src/pane\.sh)$'
+
+  - repo: https://github.com/scop/pre-commit-shfmt
+    rev: 479be5958357ba5ab65ce47172117348516860e9 # v3.14.1-1
+    hooks:
+      - id: shfmt
+        files: '^(src/pane\.sh)$'
