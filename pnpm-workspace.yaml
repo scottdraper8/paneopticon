@@ -13,3 +13,7 @@ engineStrict: true
 sideEffectsCache: false
 allowBuilds:
   protobufjs@7.6.6: false
+overrides:
+  minimatch@11.0.3: 11.0.10
+  cross-spawn@7.0.6: 7.1.0
+  katex@0.16.47: 0.18.2

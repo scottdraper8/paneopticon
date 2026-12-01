@@ -9,3 +9,4 @@ config:
     tables: false
   MD033: false
   MD060: false
+gitignore: true
